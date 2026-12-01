@@ -127,6 +127,17 @@ def _slot_key(entry):
     return entry["kind"] + ":" + entry["slot"]
 
 
+def skip_elapsed_slots_on_resume(db, task):
+    now = local_now()
+    if not task.random_enabled or not _day_active(task, now.date()):
+        return
+    state = _ensure_day(db, task, now.date(), now)
+    completed = set(json.loads(state.completed_slots))
+    completed.update(_slot_key(entry) for entry in json.loads(state.plan)
+                     if datetime.fromisoformat(entry["run_at"]) <= now)
+    state.completed_slots = json.dumps(sorted(completed))
+
+
 def register_random_jobs(app, task):
     from .scheduler import run_task_job
 
@@ -169,9 +180,9 @@ def register_random_jobs(app, task):
 
 def refresh_daily_jobs(task_id, app):
     from .scheduler import register_task_jobs
-    with app.config["DB_SESSION_FACTORY"]() as db:
+    with app.config["TASK_RUNTIME"].task_lock(task_id), app.config["DB_SESSION_FACTORY"]() as db:
         task = db.query(Task).filter_by(id=task_id).first()
-        if task and task.enabled:
+        if task and task.enabled and not task.paused:
             register_task_jobs(app, task)
 
 
@@ -215,6 +226,8 @@ def day_summary(task, state, scheduled_runs, active_run, now):
             status = "running"
         elif progress["today_fallback_done"]:
             status = "failed"
+        elif task.enabled and task.paused:
+            status = "paused"
         elif task.enabled and next_runs:
             status = "scheduled"
             next_run_at = min(next_runs).isoformat()
@@ -237,7 +250,7 @@ def execute_random_attempt(task_id, app, kind, day, slot, signature):
     now = local_now()
     with app.config["DB_SESSION_FACTORY"]() as db:
         task = db.query(Task).filter_by(id=task_id).first()
-        if not task or not task.enabled or not task.random_enabled or day != now.date().isoformat():
+        if not task or not task.enabled or task.paused or not task.random_enabled or day != now.date().isoformat():
             return
         if not _day_active(task, now.date()) or schedule_signature(task) != signature:
             return
@@ -350,7 +363,7 @@ def dispatch_pending_notices(app):
             notices = db.query(TaskNotice).filter(TaskNotice.delivered_at.is_(None)).order_by(TaskNotice.id).all()
             for notice in notices:
                 task = notice.day.task
-                if not task.enabled:
+                if not task.enabled or task.paused:
                     continue
                 errors = []
                 channels = [("wx_sent", task.wx_key, wx_send), ("qq_sent", task.qq_key, sendQQmessage)]

@@ -248,9 +248,10 @@
     .login-card .field-col { margin-top: 16px; }
     .login-card .btn { margin-top: 20px; padding: 10px 20px; }
     .error-text { color: var(--danger); min-height: 20px; margin-top: 12px; }
-    .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+    .summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
     .summary strong { display: block; font-size: 26px; margin-bottom: 4px; }
     .tag-running { color: var(--accent); border-color: var(--accent); }
+    .tag-paused { color: #fde68a; border-color: #a38435; }
     .tag-expired, .tag-unscheduled { color: var(--danger); border-color: var(--danger); }
     .selected { background: rgba(56,189,248,0.1); }
     .muted { font-size: 11px; color: var(--text-soft); margin-top: 4px; }
@@ -266,6 +267,8 @@
       color: #cbd5e1;
     }
     .schedule-mode-periods, .btn-periods { color: #bae6fd; border-color: #28749a; background: #0c293b; }
+    .btn-pause { color: #fde68a; border-color: #98732c; background: #312513; }
+    .btn-resume { color: #bbf7d0; border-color: #357955; background: #133025; }
     .task-actions { display: grid; gap: 6px; justify-items: stretch; }
     .task-actions .btn { justify-content: center; }
     .task-periods { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 5px; }
@@ -273,6 +276,7 @@
     .task-period-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
     .period-status { color: #cbd5e1; font-size: 11px; }
     .period-status-running { color: #7dd3fc; }
+    .period-status-paused { color: #fde68a; }
     .period-status-success { color: #86efac; }
     .period-status-failed, .period-status-missed { color: #fca5a5; }
     .period-draft { color: #bae6fd; padding: 8px 10px; border-radius: 8px; background: #0c293b; }
@@ -280,6 +284,7 @@
     .table-hint { display: none; margin-top: 8px; }
     @media (max-width: 1100px) { .table-hint { display: block; } }
     .btn:disabled { cursor: wait; opacity: 0.6; }
+    #taskActionStatus:not(:empty) { margin: 4px 0 8px; color: var(--text-main); }
     .log-message { overflow-wrap: anywhere; }
     .status-text, .label { line-height: 1.6; overflow-wrap: anywhere; }
     @media (max-width: 640px) {
@@ -289,7 +294,7 @@
       .header { gap: 12px; }
       .header > div:first-child { width: 100%; }
       .header .row { width: 100%; margin: 0; gap: 8px; }
-      .summary { gap: 8px; }
+      .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .summary .card { padding: 12px 10px; }
       .summary strong { font-size: 24px; }
       .summary .status-text { font-size: 11px; }
@@ -330,7 +335,7 @@
           <span class="title-pill">Admin</span>
           <span>签到任务后台管理</span>
         </div>
-        <div class="subtitle">用于查看、筛选、启用/禁用和删除签到任务，并浏览执行日志。</div>
+        <div class="subtitle">查看、暂停和管理签到任务，浏览执行日志。</div>
       </div>
       <div class="status-text">
         <span id="healthDot" class="status-dot"></span>
@@ -346,9 +351,10 @@
 
     <div id="adminPanel" hidden>
     <div class="summary">
-      <div class="card"><strong id="enabledCount">0</strong><span class="status-text">启用任务</span></div>
+      <div class="card"><strong id="enabledCount">0</strong><span class="status-text">已启用</span></div>
       <div class="card"><strong id="runningCount">0</strong><span class="status-text">正在执行</span></div>
       <div class="card"><strong id="scheduledCount">0</strong><span class="status-text">等待调度</span></div>
+      <div class="card"><strong id="pausedCount">0</strong><span class="status-text">已暂停</span></div>
     </div>
     <div id="refreshStatus" class="status-text" role="status" style="margin-bottom:12px;">每 10 秒自动刷新，时间按北京时间显示。</div>
     <div class="layout">
@@ -365,6 +371,7 @@
             <option value="">全部执行状态</option>
             <option value="running">正在执行</option>
             <option value="scheduled">等待调度</option>
+            <option value="paused">已暂停</option>
             <option value="pending">尚未生效</option>
             <option value="expired">已到期</option>
             <option value="disabled">已禁用</option>
@@ -378,6 +385,8 @@
           </select>
           <button id="btnReloadTasks" class="btn btn-ghost">刷新列表</button>
         </div>
+        <p id="pauseReminderHint" class="status-text" style="margin:0 0 8px;">暂停期间每天北京时间 09:00 提醒一次。若当天 09:00 后暂停，会在下一次检查时提醒。优先用微信，仅填写 QQ Key 时用 QQ。未填写通知 Key 时不推送。</p>
+        <div id="taskActionStatus" class="status-text" role="status"></div>
         <div class="scroll task-scroll">
           <table>
             <thead>

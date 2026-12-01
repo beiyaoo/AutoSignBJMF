@@ -12,7 +12,8 @@ from .log_display import task_log_payload
 from .qr_login import QRLoginService
 from .runtime import TaskRuntime
 from .schedule_policy import policy_fields, validate_policy, period_times
-from .daily_schedule import local_now, day_summary, dispatch_pending_notices
+from .daily_schedule import local_now, day_summary, dispatch_pending_notices, skip_elapsed_slots_on_resume
+from .pause_reminders import dispatch_pause_reminders
 from .models import TaskDay
 import json
 import os
@@ -57,6 +58,8 @@ def create_app(start_scheduler=True):
     register_existing_tasks(app)
     scheduler.add_job(dispatch_pending_notices, "interval", minutes=1, args=[app],
                       id="pending_task_notices", coalesce=True, misfire_grace_time=None)
+    scheduler.add_job(dispatch_pause_reminders, "interval", minutes=1, args=[app],
+                      id="paused_task_reminders", coalesce=True, misfire_grace_time=None)
     if start_scheduler:
         scheduler.resume()
 
@@ -301,6 +304,7 @@ def create_app(start_scheduler=True):
                         "times": times,
                         **policy_fields(task),
                         "enabled": task.enabled,
+                        "paused": task.paused,
                         "date_start": task.date_start.isoformat() if task.date_start else None,
                         "date_end": task.date_end.isoformat() if task.date_end else None,
                     }
@@ -336,6 +340,7 @@ def create_app(start_scheduler=True):
                     "times": json.loads(task.times or "[]"),
                     **policy_fields(task),
                     "enabled": task.enabled,
+                    "paused": task.paused,
                     "date_start": task.date_start.isoformat() if task.date_start else None,
                     "date_end": task.date_end.isoformat() if task.date_end else None,
                     "created_at": task.created_at.isoformat() if task.created_at else None,
@@ -440,6 +445,7 @@ def create_app(start_scheduler=True):
                         "times": json.loads(task.times or "[]"),
                         **policy_fields(task),
                         "enabled": task.enabled,
+                        "paused": task.paused,
                         "date_start": task.date_start.isoformat() if task.date_start else None,
                         "date_end": task.date_end.isoformat() if task.date_end else None,
                         "created_at": task.created_at.isoformat() if task.created_at else None,
@@ -570,6 +576,8 @@ def create_app(start_scheduler=True):
                         **policy_fields(t),
                         **day_summary(t, daily_states.get(t.id), scheduled_runs, active_runs.get(t.id, {}), now),
                         "enabled": t.enabled,
+                        "paused": t.paused,
+                        "paused_reminder_on": t.paused_reminder_on,
                         "date_start": t.date_start.isoformat() if t.date_start else None,
                         "date_end": t.date_end.isoformat() if t.date_end else None,
                         "created_at": t.created_at.isoformat() if t.created_at else None,
@@ -594,6 +602,7 @@ def create_app(start_scheduler=True):
         - wx_key, qq_key
         - times: ["07:30:00","12:30:15"]
         - enabled: bool
+        - paused: bool（保留配置并暂停调度）
         - date_start: "2026-03-01"（可选，任务开始日期）
         - date_end: "2026-03-31"（可选，任务结束日期）
         """
@@ -604,10 +613,17 @@ def create_app(start_scheduler=True):
         data = request.get_json(silent=True) or {}
 
         SessionLocal = app.config["DB_SESSION_FACTORY"]
-        with SessionLocal() as db:
+        runtime = app.config["TASK_RUNTIME"]
+        with runtime.task_submission_lock, runtime.task_lock(task_id), SessionLocal() as db:
             task = db.query(Task).filter(Task.id == task_id).first()
             if not task:
                 return jsonify({"error": "not found"}), 404
+
+            was_paused = task.paused
+            if "paused" in data:
+                if not isinstance(data["paused"], bool):
+                    return jsonify({"error": "paused must be a boolean"}), 400
+                task.paused = data["paused"]
 
             if "lat" in data:
                 task.lat = str(data.get("lat") or task.lat)
@@ -664,18 +680,14 @@ def create_app(start_scheduler=True):
             for field, value in schedule_fields.items():
                 setattr(task, field, value)
 
+            if was_paused and not task.paused:
+                skip_elapsed_slots_on_resume(db, task)
             db.commit()
             db.refresh(task)
 
             # 重建调度，同时移除旧时间点并应用日期范围变化。
-            new_enabled = bool(task.enabled)
             new_times = json.loads(task.times or "[]")
-
-            if not new_enabled:
-                # 禁用任务：移除所有 job
-                unregister_task_jobs(app, task.id)
-            else:
-                register_task_jobs(app, task)
+            register_task_jobs(app, task)
 
             return jsonify(
                 {
@@ -690,6 +702,8 @@ def create_app(start_scheduler=True):
                     "times": new_times,
                     **policy_fields(task),
                     "enabled": task.enabled,
+                    "paused": task.paused,
+                    "paused_reminder_on": task.paused_reminder_on,
                     "date_start": task.date_start.isoformat() if task.date_start else None,
                     "date_end": task.date_end.isoformat() if task.date_end else None,
                     "created_at": task.created_at.isoformat() if task.created_at else None,
