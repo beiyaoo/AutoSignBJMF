@@ -11,11 +11,11 @@ const periodEditor = createPeriodEditor({
 });
 const runtimeLabels = {
   running: "正在执行", scheduled: "等待调度", pending: "尚未生效",
-  expired: "已到期", disabled: "已禁用", unscheduled: "未注册调度"
+  expired: "已到期", disabled: "已禁用", paused: "已暂停", unscheduled: "未注册调度"
 };
 const periodStatusLabels = {
   success: "已签到", running: "执行中", scheduled: "待执行",
-  failed: "兜底失败", missed: "已错过", unscheduled: "未调度"
+  failed: "兜底失败", missed: "已错过", paused: "已暂停", unscheduled: "未调度"
 };
 const logLabels = { success: "签到成功", error: "执行出错", skipped: "已跳过" };
 const beijingClock = new Intl.DateTimeFormat("zh-CN", {
@@ -27,6 +27,8 @@ let refreshTimer = null;
 let refreshing = false;
 let currentTaskId = null;
 let tasksCache = [];
+let taskLoadVersion = 0;
+const pendingPauseTasks = new Set();
 
 function formatTime(value, utc = false) {
   if (!value) return "—";
@@ -110,6 +112,13 @@ function addDetail(cell, value) {
   cell.appendChild(detail);
 }
 
+function pauseReminderDetail(task) {
+  if (!task.enabled) return "暂停状态已保留，启用任务后才会推送提醒。";
+  if (task.wx_key?.trim()) return "每天一次微信提醒";
+  if (task.qq_key?.trim()) return "每天一次 QQ 提醒";
+  return "未配置通知 Key，暂停期间不会推送提醒。";
+}
+
 function scheduleMode(task) {
   if (task.periods?.length) return "periods";
   return task.random_enabled ? "daily" : "fixed";
@@ -176,6 +185,7 @@ function renderTasks() {
   byId("enabledCount").textContent = tasksCache.filter(task => task.enabled).length;
   byId("runningCount").textContent = tasksCache.filter(task => task.runtime_status === "running").length;
   byId("scheduledCount").textContent = tasksCache.filter(task => task.runtime_status === "scheduled").length;
+  byId("pausedCount").textContent = tasksCache.filter(task => task.enabled && task.paused).length;
   const name = byId("filterName").value.trim().toLowerCase();
   const classId = byId("filterClass").value.trim().toLowerCase();
   const enabled = byId("filterEnabled").value;
@@ -225,16 +235,29 @@ function renderTasks() {
     tag.textContent = runtimeLabels[task.runtime_status] || "未知";
     state.appendChild(tag);
     if (!task.enabled && task.runtime_status === "running") addDetail(state, "已禁用，等待本次执行结束");
+    if (task.paused) {
+      if (task.running_count) addDetail(state, "本次执行结束后暂停");
+      addDetail(state, pauseReminderDetail(task));
+    }
     if (task.running_since) addDetail(state, "开始：" + formatTime(task.running_since));
-    addDetail(state, "下次：" + formatTime(task.next_run_at));
+    if (!task.paused) addDetail(state, "下次：" + formatTime(task.next_run_at));
     const result = addCell(row, task.latest_run ? logLabels[task.latest_run.status] || task.latest_run.status : "尚未执行", "最近结果");
     if (task.latest_run) addDetail(result, formatTime(task.latest_run.run_at));
-    if (mode === "daily") {
+    if (mode === "daily" && !task.paused) {
       addDetail(result, task.today_succeeded ? "今日已成功，跳过其余尝试" : `普通连续失败 ${task.today_regular_failures || 0} 次`);
     }
     const actions = addCell(row, "", "操作");
     const actionsGroup = document.createElement("div");
     actionsGroup.className = "task-actions";
+    if (task.enabled || task.paused) {
+      const pauseButton = document.createElement("button");
+      pauseButton.type = "button";
+      pauseButton.className = task.paused ? "btn btn-pause btn-resume" : "btn btn-pause";
+      pauseButton.textContent = task.paused ? "恢复签到" : "暂停签到";
+      pauseButton.disabled = pendingPauseTasks.has(task.id);
+      pauseButton.addEventListener("click", () => setTaskPaused(task, pauseButton));
+      actionsGroup.appendChild(pauseButton);
+    }
     const periodsButton = document.createElement("button");
     periodsButton.type = "button";
     periodsButton.className = "btn btn-periods";
@@ -252,15 +275,50 @@ function renderTasks() {
 }
 
 async function loadTasks() {
+  const version = ++taskLoadVersion;
   const tasks = await apiRequest("/api/admin/tasks");
+  if (version !== taskLoadVersion) return;
   tasksCache = Array.isArray(tasks) ? tasks : [];
   if (currentTaskId && !tasksCache.some(task => task.id === currentTaskId)) clearSelection();
   renderTasks();
   updateDayState();
 }
 
+async function setTaskPaused(task, button) {
+  if (pendingPauseTasks.has(task.id)) return;
+  const pause = !task.paused;
+  const action = pause ? "暂停" : "恢复";
+  const status = byId("taskActionStatus");
+  pendingPauseTasks.add(task.id);
+  button.disabled = true;
+  status.textContent = `正在${action}「${task.name}」的签到…`;
+  try {
+    const saved = await apiRequest("/api/admin/tasks/" + task.id, {
+      method: "PATCH", body: JSON.stringify({ paused: pause })
+    });
+    if (saved.paused !== pause) throw new Error("服务未确认新状态，请更新后台版本或刷新后重试。");
+    const outcome = pause ? `「${task.name}」已暂停签到。${pauseReminderDetail(saved)}` :
+      saved.enabled ? `「${task.name}」已恢复签到，暂停提醒已停止。` : `「${task.name}」已取消暂停，任务仍处于禁用状态。`;
+    status.textContent = outcome;
+    try {
+      await loadTasks();
+    } catch (_) {
+      if (signedIn) status.textContent = `${outcome}列表刷新失败，请点击「刷新列表」。`;
+    }
+  } catch (error) {
+    if (signedIn) status.textContent = `${action}签到失败：${error.message}`;
+  } finally {
+    pendingPauseTasks.delete(task.id);
+    if (signedIn) renderTasks();
+  }
+}
+
 function updateDayState() {
   const task = tasksCache.find(item => item.id === currentTaskId);
+  if (task?.paused) {
+    byId("currentDayState").textContent = `已暂停签到。${pauseReminderDetail(task)}`;
+    return;
+  }
   if (task?.periods?.length) {
     byId("currentDayState").replaceChildren();
     for (const period of task.periods) {

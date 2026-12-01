@@ -27,6 +27,8 @@ class Task(Base):
     date_start = Column(DateTime, nullable=True)
     date_end = Column(DateTime, nullable=True)
     enabled = Column(Boolean, default=True)
+    paused = Column(Boolean, nullable=False, default=False, server_default="0")
+    paused_reminder_on = Column(String(10), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

@@ -14,6 +14,7 @@ from sqlalchemy import inspect
 from web_signin.app import create_app
 from web_signin.app.daily_schedule import ZONE, _make_plan, dispatch_pending_notices, refresh_daily_jobs
 from web_signin.app.models import Task, TaskDay, TaskLog, TaskNotice
+from web_signin.app.pause_reminders import dispatch_pause_reminders
 from web_signin.app.qr_login import QRSessionState
 from web_signin.app.scheduler import register_task_jobs, run_task_job
 from utils.notification import sendQQmessage as real_send_qq, wx_send as real_send_wx
@@ -409,6 +410,102 @@ class DailyScheduleTests(unittest.TestCase):
         self.assertFalse(any(job.id.startswith(f"task_{task_id}_20300115_fallback_") for job in restarted.config["SCHEDULER"].get_jobs()))
         self.assertEqual(self.notices()[0][0], "fallback_failure")
 
+    def test_pause_removes_schedule_and_resume_does_not_replay_elapsed_fallback(self):
+        periods = [
+            {"name": "早课", "times": ["07:30:00", "08:00:00"], "fallback_time": "09:00:00"},
+            {"name": "晚课", "times": ["18:30:00"], "fallback_time": "19:00:00"},
+        ]
+        task_id = self.task(periods=periods)
+        url = f"/api/admin/tasks/{task_id}"
+        first, second, early_fallback = self.args(task_id), self.args(task_id, index=1), self.args(task_id, "fallback")
+        self.wx.return_value = False
+        self.attempt(first)
+        self.attempt(second)
+        notice, = self.notices()
+        self.assertEqual(notice[1:], (False, True, False))
+        paused = self.client.patch(url, headers=self.headers, json={"paused": True})
+        self.assertEqual(paused.status_code, 200, paused.json)
+        self.assertTrue(paused.json["paused"] and paused.json["enabled"])
+        self.assertEqual(paused.json["periods"], periods)
+        listed = self.client.get("/api/admin/tasks", headers=self.headers).json[0]
+        self.assertEqual(listed["runtime_status"], "paused")
+        self.assertIsNone(listed["next_run_at"])
+        self.assertEqual([period["status"] for period in listed["today_periods"]], ["paused", "paused"])
+        self.assertFalse(any(job.id.startswith(f"task_{task_id}_") for job in self.app.config["SCHEDULER"].get_jobs()))
+        run_task_job(*early_fallback)
+        self.assertEqual(self.attendance.call_count, 2)
+        self.assertEqual(self.wx.call_count, 1)  # The queued failure notice is not retried during pause.
+
+        self.now = self.now.replace(hour=11)
+        restarted = self.new_app()
+        self.assertFalse(any(job.id.startswith(f"task_{task_id}_") for job in restarted.config["SCHEDULER"].get_jobs()))
+        resumed = self.client.patch(url, headers=self.headers, json={"paused": False})
+        self.assertEqual(resumed.status_code, 200, resumed.json)
+        self.assertFalse(resumed.json["paused"])
+        self.assertEqual(self.args(task_id, "fallback")[4], "19:00:00")
+        self.assertEqual(self.args(task_id, "fallback", app=self.new_app())[4], "19:00:00")
+        run_task_job(*early_fallback)
+        self.assertEqual(self.attendance.call_count, 2)
+        self.attempt(self.args(task_id), "success")
+        self.assertEqual(self.attendance.call_count, 3)
+
+    def test_fixed_pause_requires_boolean_and_preserves_disabled_state(self):
+        task_id = self.task(random_enabled=False, enabled=False)
+        url = f"/api/admin/tasks/{task_id}"
+        invalid = self.client.patch(url, headers=self.headers, json={"paused": "false"})
+        self.assertEqual(invalid.status_code, 400)
+        paused = self.client.patch(url, headers=self.headers, json={"paused": True})
+        self.assertTrue(paused.json["paused"])
+        self.assertFalse(paused.json["enabled"])
+        listed = self.client.get("/api/admin/tasks", headers=self.headers).json[0]
+        self.assertEqual(listed["runtime_status"], "disabled")
+        self.client.patch(url, headers=self.headers, json={"enabled": True})
+        run_task_job(task_id, self.app)
+        self.attendance.assert_not_called()
+        self.client.patch(url, headers=self.headers, json={"paused": False})
+        listed = self.client.get("/api/admin/tasks", headers=self.headers).json[0]
+        self.assertEqual(listed["runtime_status"], "scheduled")
+        run_task_job(task_id, self.app)
+        self.attendance.assert_called_once()
+
+    def test_paused_reminders_use_one_channel_once_per_beijing_day(self):
+        both = self.task(random_enabled=False, paused=True, wx_key="first-wx", qq_key="unused-qq")
+        self.task(random_enabled=False, paused=True, wx_key="   ", qq_key="second-qq")
+        self.task(random_enabled=False, paused=True, wx_key="", qq_key=None)
+        self.task(random_enabled=False, paused=True, enabled=False, wx_key="disabled-wx")
+        self.task(random_enabled=False, paused=False, wx_key="active-wx")
+        url = f"/api/admin/tasks/{both}"
+        with patch("web_signin.app.pause_reminders.local_now", side_effect=lambda: self.now):
+            self.now = self.now.replace(hour=8, minute=59)
+            dispatch_pause_reminders(self.app)
+            self.wx.assert_not_called()
+            self.qq.assert_not_called()
+
+            self.now += timedelta(minutes=1)
+            self.wx.return_value = False
+            with self.assertLogs(self.app.logger, level="WARNING"):
+                dispatch_pause_reminders(self.app)
+            self.wx.assert_called_once()
+            self.assertEqual(self.wx.call_args.args[0], "first-wx")
+            self.assertIn("恢复签到", self.wx.call_args.args[1])
+            self.qq.assert_called_once()
+            self.assertEqual(self.qq.call_args.args[0], "second-qq")
+
+            self.client.patch(url, headers=self.headers, json={"paused": False})
+            self.client.patch(url, headers=self.headers, json={"paused": True})
+            restarted = self.new_app()
+            dispatch_pause_reminders(restarted)
+            self.assertEqual(self.wx.call_count, 1)
+            self.assertEqual(self.qq.call_count, 1)
+            listed = self.client.get("/api/admin/tasks", headers=self.headers).json
+            self.assertEqual(next(task for task in listed if task["id"] == both)["paused_reminder_on"], "2030-01-15")
+
+            self.now += timedelta(days=1)
+            self.wx.return_value = True
+            dispatch_pause_reminders(restarted)
+            self.assertEqual(self.wx.call_count, 2)
+            self.assertEqual(self.qq.call_count, 2)
+
     def test_overlapping_regular_and_fallback_do_not_duplicate_success(self):
         task_id = self.task()
         regular, fallback = self.args(task_id), self.args(task_id, "fallback")
@@ -494,11 +591,13 @@ class DailyScheduleTests(unittest.TestCase):
             migrated = self.new_app()
             self.new_app()
         columns = {column["name"] for column in inspect(migrated.config["DB_ENGINE"]).get_columns("tasks")}
-        self.assertTrue({"random_enabled", "random_minutes", "fallback_time"}.issubset(columns))
+        self.assertTrue({"random_enabled", "random_minutes", "fallback_time", "paused", "paused_reminder_on"}.issubset(columns))
         with migrated.config["DB_SESSION_FACTORY"]() as db:
             task = db.get(Task, 1)
             self.assertEqual(task.cookie, "old-cookie")
             self.assertFalse(task.random_enabled)
+            self.assertFalse(task.paused)
+            self.assertIsNone(task.paused_reminder_on)
             self.assertEqual(task.random_minutes, 5)
 
     def test_notification_helpers_check_api_failure_even_when_http_is_200(self):

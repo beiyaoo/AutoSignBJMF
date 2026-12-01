@@ -3,6 +3,7 @@ import json
 import pytz
 
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.jobstores.base import JobLookupError
 from sqlalchemy import delete
 
 from .models import Task, TaskLog, TaskDay, TaskNotice
@@ -27,6 +28,8 @@ def _register_task_jobs(app, task: Task):
     """
     scheduler = app.config["SCHEDULER"]
     unregister_task_jobs(app, task.id)
+    if not task.enabled or task.paused:
+        return
     if task.random_enabled:
         with app.config["TASK_RUNTIME"].schedule_lock:
             register_random_jobs(app, task)
@@ -67,7 +70,10 @@ def unregister_task_jobs(app, task_id: int):
     with runtime.task_lock(task_id), runtime.schedule_lock:
         for job in scheduler.get_jobs():
             if job.id.startswith(f"task_{task_id}_"):
-                scheduler.remove_job(job.id)
+                try:
+                    scheduler.remove_job(job.id)
+                except JobLookupError:
+                    pass  # The scheduler may have just removed an elapsed one-off job.
 
 
 def register_existing_tasks(app):
@@ -111,7 +117,10 @@ def task_schedule_state(app, task, jobs=None, active_runs=None):
     ]
     local_now = datetime.now(pytz.timezone("Asia/Shanghai")).replace(tzinfo=None)
     running = active_runs.get(task.id, {})
-    if running:
+    if task.enabled and task.paused:
+        state = "paused"
+        next_runs = []
+    elif running:
         state = "running"
     elif not task.enabled:
         state = "disabled"
@@ -158,7 +167,7 @@ def _execute_task_job(task_id: int, SessionLocal):
 
     with SessionLocal() as db:
         task = db.query(Task).filter(Task.id == task_id).first()
-        if not task or not task.enabled or task.random_enabled:
+        if not task or not task.enabled or task.paused or task.random_enabled:
             return
         local_now = datetime.now(pytz.timezone("Asia/Shanghai")).replace(tzinfo=None)
         if task.date_start and local_now < task.date_start:

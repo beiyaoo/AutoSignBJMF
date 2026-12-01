@@ -37,6 +37,8 @@ def init_db():
         "random_minutes": "INTEGER NOT NULL DEFAULT 5",
         "fallback_time": "VARCHAR(8)",
         "periods": "JSON",
+        "paused": "BOOLEAN NOT NULL DEFAULT 0",
+        "paused_reminder_on": "VARCHAR(10)",
     }
     day_columns = {column["name"] for column in inspect(engine).get_columns("task_days")}
     with engine.begin() as connection:
